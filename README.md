@@ -28,21 +28,62 @@ It combines historical Kaggle YouTube trending datasets with automated live inge
 
 The pipeline follows a four-stage Medallion workflow orchestrated by AWS Step Functions (`yt-pipeline-orchestation`):
 
-```text
-IngestFromYouTubeAPI (Lambda)
-  └─▶ WaitForS3Consistency (10s Wait)
-        └─▶ ProcessInParallel
-              ├─ Branch 1: TransformReferenceData (Lambda -> Silver Parquet)
-              └─ Branch 2: TransformStatisticsToSilver (Lambda -> Silver Parquet)
-                    └─▶ RunDataQualityChecks (Lambda + Athena)
-                          └─▶ EvaluateDataQuality (Choice: quality_passed == true?)
-                                ├─ true  ─▶ RunSilverToGold (Glue 6.0 PySpark -> Gold Parquet) ─▶ NotifySuccess (SNS)
-                                └─ false ─▶ NotifyDQFailure (SNS) ─▶ PipelineFailed (Fail)
+```mermaid
+flowchart TD
+    Start(["Start Execution"]) --> Ingest["IngestFromYouTubeAPI\n(Lambda: youtube-ingestion-dev)"]
+
+    Ingest -->|"Success"| Wait["WaitForS3Consistency\n(Wait: 10s)"]
+    Ingest -.->|"Catch: States.ALL"| FailIngest["NotifyIngestionFailure\n(SNS Alert)"]
+
+    Wait --> ParallelIn
+
+    subgraph ProcessInParallel ["ProcessInParallel (Parallel Silver Transforms)"]
+        direction TB
+        ParallelIn(["Parallel Start"]) --> Ref["TransformReferenceData\n(Lambda: json-to-parquet-dev)"]
+        ParallelIn --> Stats["TransformStatisticsToSilver\n(Lambda: bronze-to-silver-dev)"]
+        Ref --> ParallelOut(["Parallel Join"])
+        Stats --> ParallelOut
+    end
+
+    ParallelOut -->|"Success"| DQ["RunDataQualityChecks\n(Lambda + Athena: data-quality-dev)"]
+    ProcessInParallel -.->|"Catch: States.ALL"| FailTransform["NotifyTransformFailure\n(SNS Alert)"]
+
+    DQ -->|"Success"| Choice{"EvaluateDataQuality\nquality_passed == true?"}
+    DQ -.->|"Catch: States.ALL"| FailDQ["NotifyDQFailure\n(SNS Alert)"]
+
+    Choice -->|"true"| Gold["RunSilverToGold\n(Glue 6.0 PySpark: silver-to-gold-dev)"]
+    Choice -->|"false (Default)"| FailDQ
+
+    Gold -->|"Success"| Success["NotifySuccess\n(SNS Success Alert)"]
+    Gold -.->|"Catch: States.ALL"| FailGold["NotifyGoldFailure\n(SNS Alert)"]
+
+    Success --> Done(["Execution Succeeded"])
+
+    FailIngest --> Failed(["PipelineFailed\n(Fail State)"])
+    FailTransform --> Failed
+    FailDQ --> Failed
+    FailGold --> Failed
+
+    classDef terminal fill:#1E293B,stroke:#0F172A,color:#FFFFFF
+    classDef lambda fill:#E67E22,stroke:#B95D0B,color:#FFFFFF
+    classDef waitNode fill:#475569,stroke:#334155,color:#FFFFFF
+    classDef choiceNode fill:#0284C7,stroke:#0369A1,color:#FFFFFF
+    classDef glueNode fill:#7C3AED,stroke:#5B21B6,color:#FFFFFF
+    classDef successNode fill:#16A34A,stroke:#15803D,color:#FFFFFF
+    classDef failNode fill:#DC2626,stroke:#991B1B,color:#FFFFFF
+
+    class Start,Done,ParallelIn,ParallelOut terminal
+    class Ingest,Ref,Stats,DQ lambda
+    class Wait waitNode
+    class Choice choiceNode
+    class Gold glueNode
+    class Success successNode
+    class FailIngest,FailTransform,FailDQ,FailGold,Failed failNode
 ```
 
 ### 1. Data Sources & Bronze Layer (Raw Data)
 
-- **Historical Backfill (`scripts/aws_copy.sh`):** Uploads regional Kaggle YouTube CSVs (`*videos.csv`) and category JSONs (`*_category_id.json`) into the Bronze S3 bucket using Hive-style `region=<code >` partitioning.
+- **Historical Backfill (`scripts/aws_copy.sh`):** Uploads regional Kaggle YouTube CSVs (`*videos.csv`) and category JSONs (`*_category_id.json`) into the Bronze S3 bucket using Hive-style `region=<code>` partitioning.
 - **Automated Live Ingestion (`lambda/youtube_api_integstion/lambda_function.py`):**
   - Calls the **YouTube Data API v3** (`/videos?chart=mostPopular` and `/videoCategories`) across configured regions (`US,GB,CA,DE,FR,IN,JP,KR,MX,RU`).
   - Sends uppercase ISO `regionCode` values to the Google API while writing lowercase Hive-partitioned JSON files to S3 (`region=us/date=YYYY-MM-DD/hour=HH/<ingestion_id>.json`).
