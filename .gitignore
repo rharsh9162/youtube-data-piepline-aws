@@ -1,0 +1,20 @@
+# AI tool instructions & local steering
+.kiro/
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+
+# Python cache & virtualenvs
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Secrets & local packaging artifacts
+.env
+*.zip
+*.log
+
+# Large raw Kaggle CSV datasets (~514 MB total; download from Kaggle / stored in Bronze S3)
+data/*.csv
